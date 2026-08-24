@@ -1,5 +1,6 @@
 #include <iostream>
 #include <deque>
+#include <vector>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -182,14 +183,31 @@ public:
     }
 };
 
+// ---------- Player ----------
+// A Player is one Snake and the Score that Snake has earned.
+struct Player {
+    Snake snake;
+    int score;
+    Player(int x, int y) : snake(x, y), score(0) {}
+};
+
+// Body glyphs, one per player, indexed modulo the palette size. This says how
+// many distinct colours exist, never how many players there are.
+static const char* BODY_GLYPH[] = { "🟢", "🟡", "🔵", "🟣" };
+static const int BODY_GLYPH_COUNT = 4;
+
 // ---------- Food ----------
 class Food {
     Pos p;
 public:
-    void spawn(const Snake& s, int size) {
+    // Rejects any square occupied by any player's snake, however many there are.
+    void spawn(const vector<Player>& players, int size) {
         while (true) {
             p = Pos(rand() % size, rand() % size);
-            if (!s.onPos(p)) break;
+            bool blocked = false;
+            for (size_t i = 0; i < players.size(); i++)
+                if (players[i].snake.onPos(p)) { blocked = true; break; }
+            if (!blocked) break;
         }
     }
     Pos pos() const { return p; }
@@ -197,27 +215,54 @@ public:
 
 // ---------- Game ----------
 class Game {
-    int size, sc, hi, sp;
-    Snake* sn;
+    // ---------------------------------------------------------------
+    // The one place that says how many snakes there are.
+    // Nothing else in this file states the count; everything derives
+    // it from players.size().
+    // ---------------------------------------------------------------
+    static const int PLAYER_COUNT = 2;
+
+    int size, hi, sp;
+    vector<Player> players;
+    vector<int> losers;      // players that died this round; empty if ESC ended it
     Food* fd;
     bool ov;
     HighScoreManager hsManager;
     bool newHighScore;
-    
+
+    // Builds a fresh set of players. Player i starts two rows below player i-1,
+    // so player 0 starts exactly where the single snake always started.
+    void spawnPlayers() {
+        players.clear();
+        for (int i = 0; i < PLAYER_COUNT; i++)
+            players.push_back(Player(size / 2, size / 2 + 2 * i));
+    }
+
+    // Control scheme s drives player s. With one player every scheme wraps to the
+    // same snake, which is what the arrow keys and WASD both did before.
+    Snake& snakeFor(int s) { return players[s % (int)players.size()].snake; }
+
+    int bestScore() const {
+        int best = 0;
+        for (size_t i = 0; i < players.size(); i++)
+            if (players[i].score > best) best = players[i].score;
+        return best;
+    }
+
 public:
-    Game(int s) : size(s), sc(0), hi(0), ov(false), newHighScore(false) {
+    Game(int s) : size(s), hi(0), ov(false), newHighScore(false) {
 #ifdef _WIN32
         sp = 15;
 #else
         sp = 150;
 #endif
-        sn = new Snake(s / 2, s / 2);
+        spawnPlayers();
         fd = new Food();
-        fd->spawn(*sn, size);
+        fd->spawn(players, size);
         hi = hsManager.loadHighScore();
     }
 
-    ~Game() { delete sn; delete fd; }
+    ~Game() { delete fd; }
 
     void input() {
         if (!kbhit()) return;
@@ -231,10 +276,10 @@ public:
         }
         else if (key == 0 || key == 224) {
             key = getch();
-            if (key == 72) sn->setDir(UP);
-            else if (key == 80) sn->setDir(DOWN);
-            else if (key == 75) sn->setDir(LEFT);
-            else if (key == 77) sn->setDir(RIGHT);
+            if (key == 72) snakeFor(0).setDir(UP);
+            else if (key == 80) snakeFor(0).setDir(DOWN);
+            else if (key == 75) snakeFor(0).setDir(LEFT);
+            else if (key == 77) snakeFor(0).setDir(RIGHT);
         } else
 #else
         if (key == 27) {
@@ -243,10 +288,10 @@ public:
             if (next == '[') {
                 // This is an arrow key sequence
                 int arrow = getch();
-                if (arrow == 'A') sn->setDir(UP);
-                else if (arrow == 'B') sn->setDir(DOWN);
-                else if (arrow == 'C') sn->setDir(RIGHT);
-                else if (arrow == 'D') sn->setDir(LEFT);
+                if (arrow == 'A') snakeFor(0).setDir(UP);
+                else if (arrow == 'B') snakeFor(0).setDir(DOWN);
+                else if (arrow == 'C') snakeFor(0).setDir(RIGHT);
+                else if (arrow == 'D') snakeFor(0).setDir(LEFT);
             } else if (next == -1) {
                 // Just ESC key pressed (no following character)
                 ov = true;
@@ -255,24 +300,46 @@ public:
         } else
 #endif
         {
-            if (key=='w'||key=='W') sn->setDir(UP);
-            else if (key=='s'||key=='S') sn->setDir(DOWN);
-            else if (key=='a'||key=='A') sn->setDir(LEFT);
-            else if (key=='d'||key=='D') sn->setDir(RIGHT);
+            if (key=='w'||key=='W') snakeFor(1).setDir(UP);
+            else if (key=='s'||key=='S') snakeFor(1).setDir(DOWN);
+            else if (key=='a'||key=='A') snakeFor(1).setDir(LEFT);
+            else if (key=='d'||key=='D') snakeFor(1).setDir(RIGHT);
         }
     }
 
     void update() {
         if (ov) return;
-        sn->move();
-        Pos h = sn->head();
 
-        if (h.x < 0 || h.x >= size || h.y < 0 || h.y >= size) { ov = true; return; }
-        if (sn->hitSelf()) { ov = true; return; }
-        if (h == fd->pos()) {
-            sn->grow();
-            sc += 10;
-            fd->spawn(*sn, size);
+        // Every snake moves before anything is judged, so no player gains an
+        // advantage from being resolved first.
+        for (size_t i = 0; i < players.size(); i++)
+            players[i].snake.move();
+
+        // A snake dies on the wall, on itself, or on any other snake.
+        for (size_t i = 0; i < players.size(); i++) {
+            Pos h = players[i].snake.head();
+            bool dead = false;
+
+            if (h.x < 0 || h.x >= size || h.y < 0 || h.y >= size) dead = true;
+            else if (players[i].snake.hitSelf()) dead = true;
+            else {
+                for (size_t j = 0; j < players.size(); j++)
+                    if (j != i && players[j].snake.onPos(h)) { dead = true; break; }
+            }
+
+            if (dead) losers.push_back((int)i);
+        }
+        if (!losers.empty()) { ov = true; return; }
+
+        // One fruit, shared. Whoever reaches it first grows and scores; it then
+        // respawns clear of every snake, so nobody else can take the same one.
+        for (size_t i = 0; i < players.size(); i++) {
+            if (players[i].snake.head() == fd->pos()) {
+                players[i].snake.grow();
+                players[i].score += 10;
+                fd->spawn(players, size);
+                break;
+            }
         }
     }
 
@@ -281,8 +348,10 @@ public:
         
         cout << COLOR_BG << COLOR_TEXT << "  =====================================" << COLOR_RESET << "\n";
         cout << COLOR_BG << COLOR_TEXT << "                " << COLOR_TITLE << "🐍 SNAKE GAME 🐍" << COLOR_TEXT << "       " << COLOR_RESET << "\n";
-        cout << COLOR_BG << "            " << COLOR_SCORE << "Score: " << sc << COLOR_TEXT << "   " 
-             << COLOR_HIGHSCORE << "High: " << hi << COLOR_TEXT << "      " << COLOR_RESET << "\n";
+        cout << COLOR_BG << "        " << COLOR_SCORE;
+        for (size_t i = 0; i < players.size(); i++)
+            cout << "P" << (i + 1) << ": " << players[i].score << "   ";
+        cout << COLOR_HIGHSCORE << "High: " << hi << COLOR_TEXT << "   " << COLOR_RESET << "\n";
         cout << COLOR_BG << COLOR_TEXT << "  =====================================" << COLOR_RESET << "\n\n";
 
         cout << "  " << COLOR_WALL;
@@ -294,27 +363,25 @@ public:
             
             for (int x=0;x<size;x++) {
                 Pos current(x, y);
-                bool isSnake = false;
-                bool isHead = false;
+                int headOwner = -1, bodyOwner = -1;
                 bool isFood = false;
-                
-                if (sn->head() == current) {
-                    isHead = true;
-                } else if (fd->pos() == current) {
-                    isFood = true;
-                } else {
-                    for (auto& b : sn->getBody()) {
-                        if (b == current) {
-                            isSnake = true;
-                            break;
-                        }
+
+                for (size_t i = 0; i < players.size(); i++)
+                    if (players[i].snake.head() == current) { headOwner = (int)i; break; }
+
+                if (headOwner < 0) {
+                    if (fd->pos() == current) {
+                        isFood = true;
+                    } else {
+                        for (size_t i = 0; i < players.size(); i++)
+                            if (players[i].snake.onPos(current)) { bodyOwner = (int)i; break; }
                     }
                 }
-                
-                if (isHead) {
+
+                if (headOwner >= 0) {
                     cout << "🐍";
-                } else if (isSnake) {
-                    cout << "🟢";
+                } else if (bodyOwner >= 0) {
+                    cout << BODY_GLYPH[bodyOwner % BODY_GLYPH_COUNT];
                 } else if (isFood) {
                     cout << "🍎";
                 } else {
@@ -348,21 +415,31 @@ public:
         cout << COLOR_BOX << "  |                  " << COLOR_ARROW << "^" << COLOR_BOX << "                     |" << COLOR_RESET << "\n";
         cout << COLOR_BOX << "  |                " << COLOR_ARROW << "< v >" << COLOR_BOX << "                   |" << COLOR_RESET << "\n";
         cout << COLOR_BOX << "  +----------------------------------------+" << COLOR_RESET << "\n\n";
-        cout << "     " << COLOR_GREEN_TEXT << "🍎 Eat apples to grow and score!" << COLOR_RESET << "\n";
-        cout << "     " << COLOR_GREEN_TEXT << "🐍 Avoid walls and yourself!" << COLOR_RESET << "\n\n";
+        cout << "     " << COLOR_GREEN_TEXT << "Player 1: arrow keys  " << BODY_GLYPH[0] << COLOR_RESET << "\n";
+        cout << "     " << COLOR_PINK_TEXT << "Player 2: W A S D     " << BODY_GLYPH[1] << COLOR_RESET << "\n\n";
+        cout << "     " << COLOR_GREEN_TEXT << "🍎 Race for the fruit — first one there grows!" << COLOR_RESET << "\n";
+        cout << "     " << COLOR_GREEN_TEXT << "🐍 Avoid the walls, yourself, and each other!" << COLOR_RESET << "\n\n";
     }
 
     void end() {
         system(CLEAR);
-        newHighScore = hsManager.updateHighScore(sc, hi);
+        int best = bestScore();
+        newHighScore = hsManager.updateHighScore(best, hi);
 
         cout << COLOR_BG << "\n\n";
         cout << "    " << COLOR_TEXT << "=====================================" << COLOR_RESET << "\n";
         cout << "            " << COLOR_GAMEOVER << "     GAME OVER! 💀" << COLOR_RESET << "        \n";
         cout << "    " << COLOR_TEXT << "=====================================" << COLOR_RESET << "\n\n";
-        cout << COLOR_TEXT << "              Final Score: " << COLOR_SCORE << sc << COLOR_RESET << "\n";
+        if (losers.size() == 1)
+            cout << COLOR_GAMEOVER << "              Player " << (losers[0] + 1) << " loses!" << COLOR_RESET << "\n\n";
+        else if (losers.size() > 1)
+            cout << COLOR_GAMEOVER << "              Both players lose!" << COLOR_RESET << "\n\n";
+
+        for (size_t i = 0; i < players.size(); i++)
+            cout << COLOR_TEXT << "              Player " << (i + 1) << " Score: "
+                 << COLOR_SCORE << players[i].score << COLOR_RESET << "\n";
         cout << COLOR_TEXT << "              High Score:  " << COLOR_HIGHSCORE << hi << COLOR_RESET << "\n\n";
-        if (newHighScore && sc > 0) 
+        if (newHighScore && best > 0)
             cout << "         " << COLOR_HIGHSCORE << "  🏆 NEW HIGH SCORE! 🏆" << COLOR_RESET << "\n\n";
         
         cout << COLOR_TEXT << "          [" << COLOR_CONTROLS << "R" << COLOR_TEXT << "] Restart  |  [" 
@@ -388,12 +465,11 @@ public:
     }
 
     void reset() {
-        delete sn;
         delete fd;
-        sn = new Snake(size/2, size/2);
+        spawnPlayers();
+        losers.clear();
         fd = new Food();
-        fd->spawn(*sn, size);
-        sc = 0;
+        fd->spawn(players, size);
 #ifdef _WIN32
         sp = 15;
 #else
